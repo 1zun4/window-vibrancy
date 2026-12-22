@@ -88,11 +88,11 @@ impl Display {
             Backend::from_foreign_display(display.as_ptr().cast())
         });
         let (globals, mut events) = registry_queue_init::<State>(&connection)
-            .map_err(|_| Error::UnsupportedPlatform("Failed to read the Wayland globals."))?;
+            .map_err(|e| Error::WaylandError(format!("Failed to read the Wayland globals: {e}")))?;
         let queue = events.handle();
         let compositor = globals
             .bind::<WlCompositor, _, _>(&queue, 1..=6, ())
-            .map_err(|_| Error::UnsupportedPlatform("The compositor has no wl_compositor."))?;
+            .map_err(|_| Error::WaylandError("The compositor has no wl_compositor.".into()))?;
         let manager = globals
             .bind::<ExtBackgroundEffectManagerV1, _, _>(&queue, 1..=1, ())
             .ok();
@@ -101,7 +101,7 @@ impl Display {
             // Brings the capabilities, sent when the global is bound.
             events
                 .roundtrip(&mut state)
-                .map_err(|_| Error::UnsupportedPlatform("The Wayland connection failed."))?;
+                .map_err(|e| Error::WaylandError(format!("The Wayland connection failed: {e}")))?;
         }
         Ok(Self {
             connection,
@@ -122,9 +122,9 @@ fn displays() -> &'static Mutex<HashMap<usize, Display>> {
 /// The application's surface as a proxy on `connection`.
 fn surface(connection: &Connection, surface: NonNull<c_void>) -> Result<WlSurface, Error> {
     let id = unsafe { ObjectId::from_ptr(WlSurface::interface(), surface.as_ptr().cast()) }
-        .map_err(|_| Error::UnsupportedPlatform("The window's surface is not a wl_surface."))?;
+        .map_err(|_| Error::WaylandError("The window's surface is not a wl_surface.".into()))?;
     WlSurface::from_id(connection, id)
-        .map_err(|_| Error::UnsupportedPlatform("The window's surface is not a wl_surface."))
+        .map_err(|_| Error::WaylandError("The window's surface is not a wl_surface.".into()))
 }
 
 pub fn apply_blur(
@@ -137,20 +137,24 @@ pub fn apply_blur(
         Entry::Occupied(entry) => entry.into_mut(),
         Entry::Vacant(entry) => entry.insert(Display::new(display)?),
     };
+
     // Capabilities can change at any time; the application's event loop reads them into our queue.
     let _ = display.events.dispatch_pending(&mut display.state);
     let Some(manager) = display.manager.as_ref().filter(|_| display.state.blur) else {
         return Err(Error::UnsupportedPlatform(
-            "\"apply_blur()\" needs a compositor with blur through ext-background-effect-v1.",
+            "\"apply_wayland_blur()\" needs a compositor with blur through ext-background-effect-v1.",
         ));
     };
 
     let surface = surface(&display.connection, surface_ptr)?;
     let queue = display.events.handle();
+
+    // Recreated on every call: the old effect may belong to a destroyed surface with the same key.
     let key = (surface_ptr.as_ptr() as usize, surface.id().protocol_id());
     if let Some(old) = display.effects.remove(&key) {
         old.destroy();
     }
+
     let effect = manager.get_background_effect(&surface, &queue, ());
 
     let region = display.compositor.create_region(&queue, ());
@@ -182,7 +186,7 @@ pub fn apply_blur(
     display
         .connection
         .flush()
-        .map_err(|_| Error::UnsupportedPlatform("The Wayland connection failed."))
+        .map_err(|e| Error::WaylandError(format!("Failed to flush the Wayland connection: {e}")))
 }
 
 pub fn clear_blur(display: NonNull<c_void>, surface_ptr: NonNull<c_void>) -> Result<(), Error> {
@@ -190,6 +194,7 @@ pub fn clear_blur(display: NonNull<c_void>, surface_ptr: NonNull<c_void>) -> Res
     let Some(display) = displays.get_mut(&(display.as_ptr() as usize)) else {
         return Ok(());
     };
+
     let surface = surface(&display.connection, surface_ptr)?;
     let Some(effect) = display
         .effects
@@ -197,10 +202,11 @@ pub fn clear_blur(display: NonNull<c_void>, surface_ptr: NonNull<c_void>) -> Res
     else {
         return Ok(());
     };
+
     effect.destroy();
     surface.commit();
     display
         .connection
         .flush()
-        .map_err(|_| Error::UnsupportedPlatform("The Wayland connection failed."))
+        .map_err(|e| Error::WaylandError(format!("Failed to flush the Wayland connection: {e}")))
 }
